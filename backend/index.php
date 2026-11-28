@@ -27,8 +27,11 @@ function validate_project(array $data): array
         respond(422, ['error' => 'The document must contain a layers array.']);
     }
     foreach ($data['document']['layers'] as $layer) {
-        if (!is_array($layer) || !isset($layer['id'], $layer['type']) || !in_array($layer['type'], ['image', 'text', 'shape'], true)) {
+        if (!is_array($layer) || !isset($layer['id'], $layer['type']) || !in_array($layer['type'], ['image', 'text', 'shape', 'vector'], true)) {
             respond(422, ['error' => 'The document contains an unsupported layer.']);
+        }
+        if ($layer['type'] === 'vector' && (!isset($layer['path'], $layer['color'], $layer['viewBoxWidth'], $layer['viewBoxHeight']) || !is_string($layer['path']) || strlen($layer['path']) > 1000000 || preg_match('/^[MmHhVvZz0-9.,\\s-]*$/', $layer['path']) !== 1 || preg_match('/^#[0-9a-fA-F]{6}$/', $layer['color']) !== 1 || !is_numeric($layer['viewBoxWidth']) || !is_numeric($layer['viewBoxHeight']) || $layer['viewBoxWidth'] < 1 || $layer['viewBoxWidth'] > 160 || $layer['viewBoxHeight'] < 1 || $layer['viewBoxHeight'] > 160)) {
+            respond(422, ['error' => 'The document contains an invalid vector layer.']);
         }
     }
     $name = trim($data['name']);
