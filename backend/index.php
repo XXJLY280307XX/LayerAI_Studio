@@ -48,24 +48,29 @@ header('Content-Type: application/json; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
 header('Cache-Control: no-store');
 
-$databasePath = getenv('LAYERAI_DATABASE') ?: __DIR__ . '/data/layerai.sqlite';
-$databaseDirectory = dirname($databasePath);
-if (!is_dir($databaseDirectory) && !mkdir($databaseDirectory, 0770, true) && !is_dir($databaseDirectory)) {
-    respond(500, ['error' => 'Project storage is unavailable.']);
+$host = getenv('LAYERAI_DB_HOST') ?: '127.0.0.1';
+$port = getenv('LAYERAI_DB_PORT') ?: '3306';
+$database = getenv('LAYERAI_DB_NAME') ?: 'vector_studio_ai';
+$username = getenv('LAYERAI_DB_USER');
+$password = getenv('LAYERAI_DB_PASSWORD') ?: '';
+
+if ($username === false || $username === '') {
+    respond(500, ['error' => 'Configure LAYERAI_DB_USER and LAYERAI_DB_PASSWORD for MySQL.']);
 }
 
 try {
-    $db = new PDO('sqlite:' . $databasePath, null, null, [
+    $db = new PDO("mysql:host={$host};port={$port};dbname={$database};charset=utf8mb4", $username, $password, [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES => false,
     ]);
     $db->exec(file_get_contents(__DIR__ . '/schema.sql'));
 } catch (Throwable $error) {
-    respond(500, ['error' => 'Database connection failed. Enable PHP PDO SQLite.']);
+    respond(500, ['error' => 'MySQL connection failed. Check the database settings and enable PDO MySQL.']);
 }
 
 if ($path === '/api/health' && $method === 'GET') {
-    respond(200, ['status' => 'ok', 'storage' => 'sqlite']);
+    respond(200, ['status' => 'ok', 'storage' => 'mysql']);
 }
 
 if ($path === '/api/projects' && $method === 'GET') {
@@ -76,7 +81,7 @@ if ($path === '/api/projects' && $method === 'GET') {
 if ($path === '/api/projects' && $method === 'POST') {
     [$name, $document] = validate_project(request_json());
     $id = bin2hex(random_bytes(16));
-    $now = gmdate('c');
+    $now = gmdate('Y-m-d H:i:s');
     $statement = $db->prepare('INSERT INTO projects (id, name, data_json, created_at, updated_at) VALUES (:id, :name, :data, :created, :updated)');
     $statement->execute(['id' => $id, 'name' => $name, 'data' => json_encode($document, JSON_THROW_ON_ERROR), 'created' => $now, 'updated' => $now]);
     respond(201, ['id' => $id, 'name' => $name, 'created_at' => $now, 'updated_at' => $now]);
@@ -96,7 +101,7 @@ if (preg_match('#^/api/projects/([a-f0-9]{32})$#', $path, $matches)) {
     if ($method === 'PUT') {
         [$name, $document] = validate_project(request_json());
         $statement = $db->prepare('UPDATE projects SET name = :name, data_json = :data, updated_at = :updated WHERE id = :id');
-        $statement->execute(['name' => $name, 'data' => json_encode($document, JSON_THROW_ON_ERROR), 'updated' => gmdate('c'), 'id' => $id]);
+        $statement->execute(['name' => $name, 'data' => json_encode($document, JSON_THROW_ON_ERROR), 'updated' => gmdate('Y-m-d H:i:s'), 'id' => $id]);
         if ($statement->rowCount() === 0) {
             $exists = $db->prepare('SELECT 1 FROM projects WHERE id = :id');
             $exists->execute(['id' => $id]);
