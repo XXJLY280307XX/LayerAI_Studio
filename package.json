@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "dev": "python3 -m http.server 3000 --bind 0.0.0.0",
+    "dev:fullstack": "php -S 0.0.0.0:8000 -t . backend/index.php",
     "test": "node --check app.js"
   },
   "keywords": [],
