@@ -38,6 +38,61 @@ function validate_project(array $data): array
     return [$name, $data['document']];
 }
 
+function replicate_json_request(string $url, string $token, ?array $payload = null): array
+{
+    $handle = curl_init($url);
+    $headers = ['Authorization: Bearer ' . $token, 'Accept: application/json'];
+    curl_setopt_array($handle, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT => 90,
+        CURLOPT_HTTPHEADER => $headers,
+    ]);
+    if ($payload !== null) {
+        $headers[] = 'Content-Type: application/json';
+        $headers[] = 'Prefer: wait=60';
+        curl_setopt($handle, CURLOPT_HTTPHEADER, $headers);
+        curl_setopt($handle, CURLOPT_POST, true);
+        curl_setopt($handle, CURLOPT_POSTFIELDS, json_encode($payload, JSON_THROW_ON_ERROR));
+    }
+    $body = curl_exec($handle);
+    $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+    $failed = $body === false;
+    curl_close($handle);
+    if ($failed || $status < 200 || $status >= 300) {
+        respond(502, ['error' => 'Replicate could not process the image. Check the API token and model availability.']);
+    }
+    $result = json_decode($body, true);
+    if (!is_array($result)) {
+        respond(502, ['error' => 'Replicate returned an invalid response.']);
+    }
+    return $result;
+}
+
+function download_replicate_mask(string $url): string
+{
+    $parts = parse_url($url);
+    $host = strtolower($parts['host'] ?? '');
+    if (($parts['scheme'] ?? '') !== 'https' || ($host !== 'replicate.delivery' && !str_ends_with($host, '.replicate.delivery'))) {
+        respond(502, ['error' => 'Replicate returned an unsupported mask URL.']);
+    }
+    $handle = curl_init($url);
+    curl_setopt_array($handle, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT => 30,
+    ]);
+    $bytes = curl_exec($handle);
+    $contentType = strtolower(strtok((string) curl_getinfo($handle, CURLINFO_CONTENT_TYPE), ';'));
+    $failed = $bytes === false || strlen($bytes) > 12000000;
+    curl_close($handle);
+    if ($failed || !in_array($contentType, ['image/png', 'image/jpeg', 'image/webp'], true)) {
+        respond(502, ['error' => 'Replicate returned an invalid mask image.']);
+    }
+    return 'data:' . $contentType . ';base64,' . base64_encode($bytes);
+}
+
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
 if (!str_starts_with($path, '/api/')) {
@@ -71,6 +126,65 @@ try {
 
 if ($path === '/api/health' && $method === 'GET') {
     respond(200, ['status' => 'ok', 'storage' => 'mysql']);
+}
+
+if ($path === '/api/ai/segment' && $method === 'POST') {
+    if (PHP_SAPI !== 'cli-server') {
+        respond(403, ['error' => 'AI segmentation is enabled only in the local development server until authentication is configured.']);
+    }
+    $token = getenv('REPLICATE_API_TOKEN');
+    if ($token === false || $token === '') {
+        respond(503, ['error' => 'Configure REPLICATE_API_TOKEN before using AI segmentation.']);
+    }
+    $request = request_json();
+    $imageData = $request['image'] ?? '';
+    if (!is_string($imageData) || preg_match('#^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$#', $imageData, $matches) !== 1) {
+        respond(422, ['error' => 'Send a PNG, JPEG, or WebP image.']);
+    }
+    $imageBytes = base64_decode($matches[2], true);
+    if ($imageBytes === false || strlen($imageBytes) > 1000000) {
+        respond(413, ['error' => 'AI segmentation accepts images up to 1 MB after resizing.']);
+    }
+    set_time_limit(150);
+    $modelVersion = 'fe97b453a6455861e3bac769b441ca1f1086110da7466dbb65cf1eecfd60dc83';
+    $prediction = replicate_json_request('https://api.replicate.com/v1/predictions', $token, [
+        'version' => $modelVersion,
+        'input' => [
+            'image' => $imageData,
+            'use_m2m' => true,
+            'points_per_side' => 32,
+            'pred_iou_thresh' => 0.88,
+            'stability_score_thresh' => 0.95,
+        ],
+    ]);
+    $deadline = time() + 65;
+    while (in_array($prediction['status'] ?? '', ['starting', 'processing'], true) && time() < $deadline) {
+        $getUrl = $prediction['urls']['get'] ?? '';
+        $parts = parse_url($getUrl);
+        if (($parts['scheme'] ?? '') !== 'https' || ($parts['host'] ?? '') !== 'api.replicate.com') {
+            respond(502, ['error' => 'Replicate returned an invalid prediction URL.']);
+        }
+        sleep(2);
+        $prediction = replicate_json_request($getUrl, $token);
+    }
+    if (($prediction['status'] ?? '') !== 'succeeded') {
+        respond(502, ['error' => 'Image segmentation did not finish successfully.']);
+    }
+    $output = $prediction['output'] ?? [];
+    $maskUrls = $output['individual_masks'] ?? [];
+    if (!is_array($maskUrls)) {
+        respond(502, ['error' => 'Replicate returned an invalid segmentation result.']);
+    }
+    if (!$maskUrls && is_string($output['combined_mask'] ?? null)) {
+        $maskUrls = [$output['combined_mask']];
+    }
+    $masks = [];
+    foreach (array_slice($maskUrls, 0, 12) as $maskUrl) {
+        if (is_string($maskUrl)) {
+            $masks[] = download_replicate_mask($maskUrl);
+        }
+    }
+    respond(200, ['masks' => $masks, 'truncated' => count($maskUrls) > 12]);
 }
 
 if ($path === '/api/projects' && $method === 'GET') {
