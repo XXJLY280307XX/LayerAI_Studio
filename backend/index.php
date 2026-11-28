@@ -30,7 +30,7 @@ function validate_project(array $data): array
         if (!is_array($layer) || !isset($layer['id'], $layer['type']) || !in_array($layer['type'], ['image', 'text', 'shape', 'vector'], true)) {
             respond(422, ['error' => 'The document contains an unsupported layer.']);
         }
-        if ($layer['type'] === 'vector' && (!isset($layer['path'], $layer['color'], $layer['viewBoxWidth'], $layer['viewBoxHeight']) || !is_string($layer['path']) || strlen($layer['path']) > 1000000 || preg_match('/^[MmHhVvZz0-9.,\\s-]*$/', $layer['path']) !== 1 || preg_match('/^#[0-9a-fA-F]{6}$/', $layer['color']) !== 1 || !is_numeric($layer['viewBoxWidth']) || !is_numeric($layer['viewBoxHeight']) || $layer['viewBoxWidth'] < 1 || $layer['viewBoxWidth'] > 160 || $layer['viewBoxHeight'] < 1 || $layer['viewBoxHeight'] > 160)) {
+        if ($layer['type'] === 'vector' && (!isset($layer['path'], $layer['color'], $layer['viewBoxWidth'], $layer['viewBoxHeight']) || !is_string($layer['path']) || strlen($layer['path']) > 1000000 || preg_match('/^[MmHhVvZz0-9.,\\s-]*$/', $layer['path']) !== 1 || !is_string($layer['color']) || preg_match('/^#[0-9a-fA-F]{6}$/', $layer['color']) !== 1 || !is_numeric($layer['viewBoxWidth']) || !is_numeric($layer['viewBoxHeight']) || $layer['viewBoxWidth'] < 1 || $layer['viewBoxWidth'] > 160 || $layer['viewBoxHeight'] < 1 || $layer['viewBoxHeight'] > 160)) {
             respond(422, ['error' => 'The document contains an invalid vector layer.']);
         }
     }
@@ -72,7 +72,7 @@ function replicate_json_request(string $url, string $token, ?array $payload = nu
     return $result;
 }
 
-function download_replicate_mask(string $url): string
+function download_replicate_mask(string $url, int &$remainingBytes): string
 {
     $parts = parse_url($url);
     $host = strtolower($parts['host'] ?? '');
@@ -80,17 +80,26 @@ function download_replicate_mask(string $url): string
         respond(502, ['error' => 'Replicate returned an unsupported mask URL.']);
     }
     $handle = curl_init($url);
+    $bytes = '';
     curl_setopt_array($handle, [
-        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_RETURNTRANSFER => false,
         CURLOPT_FOLLOWLOCATION => false,
         CURLOPT_CONNECTTIMEOUT => 10,
         CURLOPT_TIMEOUT => 30,
+        CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$bytes, &$remainingBytes): int {
+            $length = strlen($chunk);
+            if ($length > $remainingBytes) {
+                return 0;
+            }
+            $bytes .= $chunk;
+            $remainingBytes -= $length;
+            return $length;
+        },
     ]);
-    $bytes = curl_exec($handle);
+    $success = curl_exec($handle);
     $contentType = strtolower(strtok((string) curl_getinfo($handle, CURLINFO_CONTENT_TYPE), ';'));
-    $failed = $bytes === false || strlen($bytes) > 12000000;
     curl_close($handle);
-    if ($failed || !in_array($contentType, ['image/png', 'image/jpeg', 'image/webp'], true)) {
+    if ($success === false || !in_array($contentType, ['image/png', 'image/jpeg', 'image/webp'], true)) {
         respond(502, ['error' => 'Replicate returned an invalid mask image.']);
     }
     return 'data:' . $contentType . ';base64,' . base64_encode($bytes);
@@ -105,7 +114,12 @@ if (!str_starts_with($path, '/api/')) {
 header('Content-Type: application/json; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
 header('Cache-Control: no-store');
+if (!in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true)) {
+    respond(403, ['error' => 'The API is restricted to local requests until authentication is configured.']);
+}
 
+$db = null;
+if (str_starts_with($path, '/api/projects') || $path === '/api/health') {
 $host = getenv('LAYERAI_DB_HOST') ?: '127.0.0.1';
 $port = getenv('LAYERAI_DB_PORT') ?: '3306';
 $database = getenv('LAYERAI_DB_NAME') ?: 'layerai_studio';
@@ -126,18 +140,22 @@ try {
 } catch (Throwable $error) {
     respond(500, ['error' => 'MySQL connection failed. Check the database settings and enable PDO MySQL.']);
 }
+}
 
 if ($path === '/api/health' && $method === 'GET') {
     respond(200, ['status' => 'ok', 'storage' => 'mysql']);
 }
 
 if ($path === '/api/ai/segment' && $method === 'POST') {
-    if (PHP_SAPI !== 'cli-server') {
-        respond(403, ['error' => 'AI segmentation is enabled only in the local development server until authentication is configured.']);
-    }
     $token = getenv('REPLICATE_API_TOKEN');
     if ($token === false || $token === '') {
         respond(503, ['error' => 'Configure REPLICATE_API_TOKEN before using AI segmentation.']);
+    }
+    if (!function_exists('curl_init')) {
+        respond(503, ['error' => 'Enable the PHP cURL extension before using AI segmentation.']);
+    }
+    if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 1400000) {
+        respond(413, ['error' => 'AI segmentation accepts images up to 1 MB after resizing.']);
     }
     $request = request_json();
     $imageData = $request['image'] ?? '';
@@ -148,7 +166,7 @@ if ($path === '/api/ai/segment' && $method === 'POST') {
     if ($imageBytes === false || strlen($imageBytes) > 1000000) {
         respond(413, ['error' => 'AI segmentation accepts images up to 1 MB after resizing.']);
     }
-    set_time_limit(150);
+    set_time_limit(300);
     $modelVersion = 'fe97b453a6455861e3bac769b441ca1f1086110da7466dbb65cf1eecfd60dc83';
     $prediction = replicate_json_request('https://api.replicate.com/v1/predictions', $token, [
         'version' => $modelVersion,
@@ -182,9 +200,10 @@ if ($path === '/api/ai/segment' && $method === 'POST') {
         $maskUrls = [$output['combined_mask']];
     }
     $masks = [];
+    $remainingBytes = 24000000;
     foreach (array_slice($maskUrls, 0, 12) as $maskUrl) {
         if (is_string($maskUrl)) {
-            $masks[] = download_replicate_mask($maskUrl);
+            $masks[] = download_replicate_mask($maskUrl, $remainingBytes);
         }
     }
     respond(200, ['masks' => $masks, 'truncated' => count($maskUrls) > 12]);
