@@ -50,7 +50,7 @@ header('Cache-Control: no-store');
 
 $host = getenv('LAYERAI_DB_HOST') ?: '127.0.0.1';
 $port = getenv('LAYERAI_DB_PORT') ?: '3306';
-$database = getenv('LAYERAI_DB_NAME') ?: 'vector_studio_ai';
+$database = getenv('LAYERAI_DB_NAME') ?: 'layerai_studio';
 $username = getenv('LAYERAI_DB_USER');
 $password = getenv('LAYERAI_DB_PASSWORD') ?: '';
 
